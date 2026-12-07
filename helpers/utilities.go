@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/sets"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 	cgoscheme "k8s.io/client-go/kubernetes/scheme"
 	dynclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -1908,10 +1909,15 @@ func CreateResultMap(_ *testConfig.TestConfig, c dynclient.Client, suiteName str
 // ValidateMachineSetScaleWithDeletePolicyNewest validates that a worker MachineSet
 // can scale up and back down after remediations and that deletePolicy=Newest
 // removes the newest machine first on scale-down.
-func ValidateMachineSetScaleWithDeletePolicyNewest(tc *testConfig.TestConfig, c dynclient.Client, suiteName string) error {
-	const keepLabelKey = "ocp4e2e.openshift.io/scan-suite"
-	const keepLabelValue = "kept-after-scan"
-
+//
+// The MachineSet is put back the way it was found before this returns. A
+// failure to do that is reported as an error too, joined with whatever the
+// validation itself found.
+func ValidateMachineSetScaleWithDeletePolicyNewest(
+	tc *testConfig.TestConfig,
+	c dynclient.Client,
+	suiteName string,
+) (err error) {
 	// The Machine API does not exist on HyperShift hosted clusters: their
 	// workers are managed from the management cluster, so there is no
 	// MachineSet to scale.
@@ -1942,26 +1948,30 @@ func ValidateMachineSetScaleWithDeletePolicyNewest(tc *testConfig.TestConfig, c 
 	}
 	originalReplicas := msState.replicas
 
-	initialMachineNames, err := labelExistingMachinesForMachineSet(c, msName, keepLabelKey, keepLabelValue, suiteName)
+	// Remember which machines exist before scaling: the scale-down is judged by
+	// which of them are still there afterwards. None may be on its way out
+	// already, or that could not be told apart from the test's own scale-down.
+	initialMachines, deletingMachines, err := listMachinesForMachineSet(c, msName)
 	if err != nil {
 		return err
 	}
+	if initialMachines.Len() == 0 {
+		return fmt.Errorf("no live machines found for machineset %s", msName)
+	}
+	if deletingMachines.Len() > 0 {
+		return fmt.Errorf("machineset %s has machines already being deleted: %v", msName, sets.List(deletingMachines))
+	}
 
+	// True while spec.replicas may be above the original because of this test.
 	// Only the code below this point changes spec.replicas, so cleanup must not
 	// write it back unless we got that far.
-	scaled := false
-	defer cleanupMachineSetScaleDeletePolicyAndLabels(
-		tc,
-		c,
-		msKey,
-		msName,
-		originalReplicas,
-		&scaled,
-		msState.deletePolicy,
-		msState.hadDeletePolicy,
-		keepLabelKey,
-		initialMachineNames,
-	)
+	scaledUp := false
+	defer func() {
+		cleanupErr := restoreMachineSet(tc, c, msKey, msState, scaledUp, initialMachines)
+		if cleanupErr != nil {
+			err = errors.Join(err, fmt.Errorf("failed to restore machineset %s: %w", msName, cleanupErr))
+		}
+	}()
 
 	if err := setMachineSetDeletePolicyNewest(c, msKey, msName); err != nil {
 		return err
@@ -1972,16 +1982,15 @@ func ValidateMachineSetScaleWithDeletePolicyNewest(tc *testConfig.TestConfig, c 
 
 	// Set before the scale-up rather than after it: scaleMachineSetAndWait can
 	// fail with spec.replicas already written, and that does need restoring.
-	scaled = true
+	scaledUp = true
 	targetReplicas := originalReplicas + 1
 	if err := scaleMachineSetAndWait(tc, c, msKey, targetReplicas, msName, "up"); err != nil {
 		return err
 	}
 
-	// Identify the machine the scale-up added while it is still the only new
-	// one, so the scale-down can be checked against a specific name rather
-	// than against "nothing went missing".
-	newestMachineName, err := findMachineAddedByScaleUp(c, msName, initialMachineNames)
+	// The scale-up has to have added exactly one machine. Check that now, while
+	// it is easy to tell, and name the machine the scale-down has to remove.
+	newestMachineName, err := findMachineAddedByScaleUp(c, msName, initialMachines)
 	if err != nil {
 		return err
 	}
@@ -1990,8 +1999,11 @@ func ValidateMachineSetScaleWithDeletePolicyNewest(tc *testConfig.TestConfig, c 
 	if err := scaleMachineSetAndWait(tc, c, msKey, originalReplicas, msName, "down"); err != nil {
 		return err
 	}
+	// spec.replicas is back at its original value, so cleanup has nothing left
+	// to scale. What remains is to check which machine the scale-down removed.
+	scaledUp = false
 
-	if err := verifyNewestMachineDeleted(tc, c, msName, newestMachineName, initialMachineNames); err != nil {
+	if err := verifyNewestMachineDeleted(tc, c, msName, initialMachines); err != nil {
 		return err
 	}
 
@@ -2097,86 +2109,60 @@ func getMachineSetState(c dynclient.Client, msKey types.NamespacedName) (*machin
 	}, nil
 }
 
-// updateWithConflictRetry reads the object, applies mutate, and writes it back,
+// updateMachineSet reads the MachineSet, applies mutate, and writes it back,
 // retrying from a fresh read when the API server reports a conflict.
 //
-// The machine-API controllers write to MachineSet and Machine objects whenever
-// a machine is created, becomes ready, or goes away, which is more or less
+// The machine-API controllers write to a MachineSet whenever one of its
+// machines is created, becomes ready, or goes away, which is more or less
 // continuously during a scale test and during the post-remediation reboots that
 // precede it. An object held across any other API call is therefore likely to
 // be stale by the time it is written, so read immediately before writing and
 // re-read rather than give up when someone else got there first.
-func updateWithConflictRetry(
+func updateMachineSet(
 	c dynclient.Client,
-	gvk schema.GroupVersionKind,
-	key types.NamespacedName,
-	mutate func(obj *unstructured.Unstructured) error,
+	msKey types.NamespacedName,
+	mutate func(ms *unstructured.Unstructured) error,
 ) error {
-	// Mirrors the shape of client-go's retry.DefaultRetry, which is not
-	// vendored here.
-	const maxConflictRetries = 5
-	const conflictRetryDelay = 10 * time.Millisecond
-
-	var lastConflict error
-	for attempt := 1; attempt <= maxConflictRetries; attempt++ {
-		obj := &unstructured.Unstructured{}
-		obj.SetGroupVersionKind(gvk)
-		if err := c.Get(goctx.TODO(), key, obj); err != nil {
-			return err
+	// The same budget as client-go's retry.DefaultRetry: five attempts close
+	// together, because a conflict is settled by reading again, not by waiting.
+	bo := backoff.WithMaxRetries(backoff.NewConstantBackOff(10*time.Millisecond), 4)
+	msGVK := schema.GroupVersionKind{Group: "machine.openshift.io", Version: "v1beta1", Kind: "MachineSet"}
+	return backoff.RetryNotify(func() error {
+		ms := &unstructured.Unstructured{}
+		ms.SetGroupVersionKind(msGVK)
+		if err := c.Get(goctx.TODO(), msKey, ms); err != nil {
+			return backoff.Permanent(err)
 		}
-		if err := mutate(obj); err != nil {
-			return err
+		if err := mutate(ms); err != nil {
+			return backoff.Permanent(err)
 		}
 
-		err := c.Update(goctx.TODO(), obj)
-		if err == nil {
-			return nil
-		}
-		if !apierrors.IsConflict(err) {
+		err := c.Update(goctx.TODO(), ms)
+		if apierrors.IsConflict(err) {
 			return err
 		}
-
-		lastConflict = err
-		log.Printf("conflict updating %s %s (attempt %d/%d), retrying from a fresh read",
-			gvk.Kind, key.Name, attempt, maxConflictRetries)
-		time.Sleep(conflictRetryDelay)
-	}
-	return fmt.Errorf("gave up updating %s %s after %d conflicts: %w",
-		gvk.Kind, key.Name, maxConflictRetries, lastConflict)
+		// Only a conflict is worth another attempt; any other outcome,
+		// success included, ends the retries here.
+		return backoff.Permanent(err)
+	}, bo, func(err error, _ time.Duration) {
+		log.Printf("conflict updating machineset %s, retrying from a fresh read: %v", msKey.Name, err)
+	})
 }
 
-// machineNames splits a MachineSet's machines into those that are live and
-// those that are on their way out.
+// listMachinesForMachineSet returns the names of the MachineSet's machines,
+// split into those that are live and those that are on their way out.
 //
 // The distinction matters because the MachineSet controller stops counting a
 // machine toward status.readyReplicas as soon as it sets a deletionTimestamp,
 // but the Machine object itself survives the whole drain and deprovision,
 // which takes minutes. A machine that is merely present has therefore not
 // necessarily been preserved.
-type machineNames struct {
-	live     map[string]struct{}
-	deleting map[string]struct{}
-}
-
-// has reports whether the machine still exists at all, deleting or not.
-func (m *machineNames) has(name string) bool {
-	_, live := m.live[name]
-	_, deleting := m.deleting[name]
-	return live || deleting
-}
-
-// preserved reports whether the machine exists and is not being torn down.
-func (m *machineNames) preserved(name string) bool {
-	_, live := m.live[name]
-	return live
-}
-
-func listMachinesForMachineSet(c dynclient.Client, msName string) (*machineNames, error) {
+func listMachinesForMachineSet(c dynclient.Client, msName string) (live, deleting sets.Set[string], err error) {
 	const machineAPINamespace = "openshift-machine-api"
 
 	machineSelector, err := labels.Parse("machine.openshift.io/cluster-api-machineset=" + msName)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse machineset machine selector: %w", err)
+		return nil, nil, fmt.Errorf("failed to parse machineset machine selector: %w", err)
 	}
 	machineList := &unstructured.UnstructuredList{}
 	machineList.SetGroupVersionKind(schema.GroupVersionKind{
@@ -2188,125 +2174,67 @@ func listMachinesForMachineSet(c dynclient.Client, msName string) (*machineNames
 		Namespace:     machineAPINamespace,
 		LabelSelector: machineSelector,
 	}); err != nil {
-		return nil, fmt.Errorf("failed to list machines for machineset %s: %w", msName, err)
+		return nil, nil, fmt.Errorf("failed to list machines for machineset %s: %w", msName, err)
 	}
 
-	names := &machineNames{
-		live:     make(map[string]struct{}, len(machineList.Items)),
-		deleting: make(map[string]struct{}),
-	}
+	live, deleting = sets.New[string](), sets.New[string]()
 	for i := range machineList.Items {
 		m := &machineList.Items[i]
 		if m.GetDeletionTimestamp() != nil {
-			names.deleting[m.GetName()] = struct{}{}
+			deleting.Insert(m.GetName())
 			continue
 		}
-		names.live[m.GetName()] = struct{}{}
+		live.Insert(m.GetName())
 	}
-	return names, nil
+	return live, deleting, nil
 }
 
-func labelExistingMachinesForMachineSet(
-	c dynclient.Client,
-	msName, keepLabelKey, keepLabelValue, suiteName string,
-) (map[string]struct{}, error) {
-	const machineAPINamespace = "openshift-machine-api"
-
-	initial, err := listMachinesForMachineSet(c, msName)
-	if err != nil {
-		return nil, err
-	}
-	if len(initial.live) == 0 {
-		return nil, fmt.Errorf("no live machines found for machineset %s", msName)
-	}
-	if len(initial.deleting) > 0 {
-		return nil, fmt.Errorf("machineset %s has machines already being deleted: %v", msName, initial.deleting)
-	}
-
-	machineGVK := schema.GroupVersionKind{Group: "machine.openshift.io", Version: "v1beta1", Kind: "Machine"}
-	initialMachineNames := make(map[string]struct{}, len(initial.live))
-	for machineName := range initial.live {
-		initialMachineNames[machineName] = struct{}{}
-		key := types.NamespacedName{Name: machineName, Namespace: machineAPINamespace}
-		err := updateWithConflictRetry(c, machineGVK, key, func(m *unstructured.Unstructured) error {
-			lbls := m.GetLabels()
-			if lbls == nil {
-				lbls = map[string]string{}
-			}
-			lbls[keepLabelKey] = keepLabelValue
-			lbls[keepLabelKey+"-suite"] = suiteName
-			m.SetLabels(lbls)
-			return nil
-		})
-		if err != nil {
-			return nil, fmt.Errorf("failed to label machine %s: %w", machineName, err)
-		}
-	}
-	return initialMachineNames, nil
-}
-
-func cleanupMachineSetScaleDeletePolicyAndLabels(
+// restoreMachineSet undoes what the scale validation changed on the MachineSet
+// and reports everything it could not put back.
+func restoreMachineSet(
 	tc *testConfig.TestConfig,
 	c dynclient.Client,
 	msKey types.NamespacedName,
-	msName string,
-	originalReplicas int64,
-	scaled *bool,
-	originalDeletePolicy string,
-	hadDeletePolicy bool,
-	keepLabelKey string,
-	initialMachineNames map[string]struct{},
-) {
-	const machineAPINamespace = "openshift-machine-api"
-	msGVK := schema.GroupVersionKind{Group: "machine.openshift.io", Version: "v1beta1", Kind: "MachineSet"}
-	// Restore spec.replicas only if the test actually wrote it. Anything that
+	original *machineSetState,
+	scaledUp bool,
+	initialMachines sets.Set[string],
+) error {
+	var errs []error
+
+	// Restore spec.replicas only if the test left it changed. Anything that
 	// fails before the scale-up (a conflict on the deletePolicy update, say)
 	// leaves the MachineSet at its original size, and writing to it here would
 	// resize a MachineSet the test never touched.
-	if *scaled {
-		err := updateWithConflictRetry(c, msGVK, msKey, func(ms *unstructured.Unstructured) error {
-			return unstructured.SetNestedField(ms.Object, originalReplicas, "spec", "replicas")
-		})
-		if err != nil {
-			log.Printf("cleanup warning: failed to restore replicas for machineset %s: %v", msName, err)
-		} else if err := waitForMachineSetReadyReplicas(tc, c, msKey, originalReplicas); err != nil {
-			log.Printf("cleanup warning: failed waiting for replicas restore on machineset %s: %v", msName, err)
+	if scaledUp {
+		// The machine the scale-up added has to be really gone as well, or a
+		// failed validation would leave an extra worker behind.
+		err := scaleMachineSetAndWait(tc, c, msKey, original.replicas, msKey.Name, "down")
+		if err == nil {
+			err = verifyNewestMachineDeleted(tc, c, msKey.Name, initialMachines)
 		}
-	} else {
-		log.Printf("cleanup: machineset %s was never scaled, leaving spec.replicas alone", msName)
+		if err != nil {
+			errs = append(errs, err)
+		}
 	}
 
-	err := updateWithConflictRetry(c, msGVK, msKey, func(ms *unstructured.Unstructured) error {
-		if hadDeletePolicy {
-			return unstructured.SetNestedField(ms.Object, originalDeletePolicy, "spec", "deletePolicy")
+	// deletePolicy goes back last: while it is still Newest, the scale-down
+	// above removes the machine this test added rather than an original one.
+	err := updateMachineSet(c, msKey, func(ms *unstructured.Unstructured) error {
+		if original.hadDeletePolicy {
+			return unstructured.SetNestedField(ms.Object, original.deletePolicy, "spec", "deletePolicy")
 		}
 		unstructured.RemoveNestedField(ms.Object, "spec", "deletePolicy")
 		return nil
 	})
 	if err != nil {
-		log.Printf("cleanup warning: failed to restore deletePolicy for machineset %s: %v", msName, err)
+		errs = append(errs, fmt.Errorf("failed to restore deletePolicy: %w", err))
 	}
 
-	machineGVK := schema.GroupVersionKind{Group: "machine.openshift.io", Version: "v1beta1", Kind: "Machine"}
-	for machineName := range initialMachineNames {
-		key := types.NamespacedName{Name: machineName, Namespace: machineAPINamespace}
-		err := updateWithConflictRetry(c, machineGVK, key, func(m *unstructured.Unstructured) error {
-			lbls := m.GetLabels()
-			delete(lbls, keepLabelKey)
-			delete(lbls, keepLabelKey+"-suite")
-			m.SetLabels(lbls)
-			return nil
-		})
-		// A machine the scale-down removed is gone, not a cleanup failure.
-		if err != nil && !apierrors.IsNotFound(err) {
-			log.Printf("cleanup warning: failed to remove keep labels from machine %s: %v", machineName, err)
-		}
-	}
+	return errors.Join(errs...)
 }
 
 func setMachineSetDeletePolicyNewest(c dynclient.Client, msKey types.NamespacedName, msName string) error {
-	msGVK := schema.GroupVersionKind{Group: "machine.openshift.io", Version: "v1beta1", Kind: "MachineSet"}
-	err := updateWithConflictRetry(c, msGVK, msKey, func(ms *unstructured.Unstructured) error {
+	err := updateMachineSet(c, msKey, func(ms *unstructured.Unstructured) error {
 		return unstructured.SetNestedField(ms.Object, "Newest", "spec", "deletePolicy")
 	})
 	if err != nil {
@@ -2336,8 +2264,7 @@ func scaleMachineSetAndWait(
 	replicas int64,
 	msName, direction string,
 ) error {
-	msGVK := schema.GroupVersionKind{Group: "machine.openshift.io", Version: "v1beta1", Kind: "MachineSet"}
-	err := updateWithConflictRetry(c, msGVK, msKey, func(ms *unstructured.Unstructured) error {
+	err := updateMachineSet(c, msKey, func(ms *unstructured.Unstructured) error {
 		return unstructured.SetNestedField(ms.Object, replicas, "spec", "replicas")
 	})
 	if err != nil {
@@ -2355,19 +2282,14 @@ func scaleMachineSetAndWait(
 func findMachineAddedByScaleUp(
 	c dynclient.Client,
 	msName string,
-	initialMachineNames map[string]struct{},
+	initialMachines sets.Set[string],
 ) (string, error) {
-	current, err := listMachinesForMachineSet(c, msName)
+	live, _, err := listMachinesForMachineSet(c, msName)
 	if err != nil {
 		return "", err
 	}
 
-	added := make([]string, 0, 1)
-	for name := range current.live {
-		if _, existed := initialMachineNames[name]; !existed {
-			added = append(added, name)
-		}
-	}
+	added := sets.List(live.Difference(initialMachines))
 	if len(added) != 1 {
 		return "", fmt.Errorf(
 			"expected exactly 1 new machine for machineset %s after scale up, found %d %v",
@@ -2378,7 +2300,8 @@ func findMachineAddedByScaleUp(
 }
 
 // verifyNewestMachineDeleted asserts that the scale-down removed the machine
-// the scale-up created, and no other.
+// the scale-up created, and no other: it waits until the MachineSet is back to
+// exactly the machines it had before the test scaled it.
 //
 // This has to poll rather than check once. scaleMachineSetAndWait returns as
 // soon as status.readyReplicas is back to the original count, which happens
@@ -2389,12 +2312,12 @@ func findMachineAddedByScaleUp(
 func verifyNewestMachineDeleted(
 	tc *testConfig.TestConfig,
 	c dynclient.Client,
-	msName, newestMachineName string,
-	initialMachineNames map[string]struct{},
+	msName string,
+	initialMachines sets.Set[string],
 ) error {
-	bo := backoff.WithMaxRetries(backoff.NewConstantBackOff(tc.APIPollInterval), 60)
+	bo := backoff.WithMaxRetries(backoff.NewConstantBackOff(tc.APIPollInterval), machineScaleRetries)
 	return backoff.RetryNotify(func() error {
-		current, err := listMachinesForMachineSet(c, msName)
+		live, deleting, err := listMachinesForMachineSet(c, msName)
 		if err != nil {
 			return err
 		}
@@ -2402,29 +2325,36 @@ func verifyNewestMachineDeleted(
 		// An original machine that is gone, or being torn down, is the exact
 		// regression this test exists to catch. Fail now rather than wait for
 		// the rest of the budget to run out.
-		for name := range initialMachineNames {
-			if !current.preserved(name) {
-				return backoff.Permanent(fmt.Errorf(
-					"machineset %s scaled down but original machine %s was deleted; expected newest machine %s to be deleted",
-					msName, name, newestMachineName,
-				))
-			}
+		if lost := initialMachines.Difference(live); lost.Len() > 0 {
+			return backoff.Permanent(fmt.Errorf(
+				"machineset %s scaled down but original machines %v were deleted; expected only the newest machine to be deleted",
+				msName, sets.List(lost),
+			))
 		}
 
-		// The newest machine is correctly on its way out once it is either
-		// marked for deletion or fully gone.
-		if current.preserved(newestMachineName) {
-			return fmt.Errorf("newest machine %s is not marked for deletion yet", newestMachineName)
+		// Every machine left besides the original ones is one the scale-up
+		// added, so the scale-down has to remove it.
+		if added := live.Difference(initialMachines); added.Len() > 0 {
+			return fmt.Errorf("newest machines %v are not marked for deletion yet", sets.List(added))
 		}
-		if current.has(newestMachineName) {
-			log.Printf("machineset %s: newest machine %s is being deleted as expected", msName, newestMachineName)
+		// A deletionTimestamp only shows that the right machine was picked. It
+		// still has to be drained and deprovisioned, and one that gets stuck on
+		// the way would stay behind as an extra worker, so wait until the
+		// Machine object is really gone.
+		if deleting.Len() > 0 {
+			return fmt.Errorf("newest machines %v are still being deleted", sets.List(deleting))
 		}
 		return nil
 	}, bo, func(err error, d time.Duration) {
-		log.Printf("waiting for machineset %s to delete newest machine %s after %s: %v",
-			msName, newestMachineName, d.String(), err)
+		log.Printf("waiting for machineset %s to delete its newest machine after %s: %v", msName, d.String(), err)
 	})
 }
+
+// machineScaleRetries bounds every wait on a machine coming up or going away:
+// 200 polls of tc.APIPollInterval, a little over 16 minutes by default. Adding
+// a worker took about four minutes in CI on AWS, so the budget only matters
+// when something is stuck.
+const machineScaleRetries = 200
 
 func waitForMachineSetReadyReplicas(
 	tc *testConfig.TestConfig,
@@ -2432,7 +2362,7 @@ func waitForMachineSetReadyReplicas(
 	msKey types.NamespacedName,
 	expected int64,
 ) error {
-	bo := backoff.WithMaxRetries(backoff.NewConstantBackOff(tc.APIPollInterval), 200)
+	bo := backoff.WithMaxRetries(backoff.NewConstantBackOff(tc.APIPollInterval), machineScaleRetries)
 	msGVK := schema.GroupVersionKind{Group: "machine.openshift.io", Version: "v1beta1", Kind: "MachineSet"}
 	return backoff.RetryNotify(func() error {
 		ms := &unstructured.Unstructured{}
