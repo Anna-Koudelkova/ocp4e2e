@@ -146,11 +146,6 @@ func TestPlatformCompliance(t *testing.T) {
 	}
 	afterRemediation = true
 
-	err = helpers.ValidateMachineSetScaleWithDeletePolicyNewest(tc, c, platformBindingName)
-	if err != nil {
-		t.Errorf("MachineSet scale/deletePolicy validation failed: %s", err)
-	}
-
 	finalResults, err := helpers.CreateResultMap(tc, c, platformBindingName)
 	if err != nil {
 		t.Fatalf("Failed to create result map: %s", err)
@@ -264,6 +259,10 @@ func TestNodeCompliance(t *testing.T) {
 	}
 	afterRemediation = true
 
+	// Node remediations change the configuration a new worker boots with, so
+	// this is the test where a worker that cannot join would show. The check
+	// adds and removes a machine, which takes minutes, so the platform test
+	// does not repeat it.
 	err = helpers.ValidateMachineSetScaleWithDeletePolicyNewest(tc, c, nodeBindingName)
 	if err != nil {
 		t.Errorf("MachineSet scale/deletePolicy validation failed: %s", err)
