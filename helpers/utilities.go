@@ -1912,6 +1912,14 @@ func ValidateMachineSetScaleWithDeletePolicyNewest(tc *testConfig.TestConfig, c 
 	const keepLabelKey = "ocp4e2e.openshift.io/scan-suite"
 	const keepLabelValue = "kept-after-scan"
 
+	// The Machine API does not exist on HyperShift hosted clusters: their
+	// workers are managed from the management cluster, so there is no
+	// MachineSet to scale.
+	if tc.Platform == "hypershift" {
+		log.Printf("Skipping machineset scale validation on HyperShift (suite=%s)", suiteName)
+		return nil
+	}
+
 	msName, msKey, err := getMachineSetForOneWorkerNode(c)
 	if err != nil {
 		return err
